@@ -53,3 +53,13 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+# custom
+build/CMakeCache.txt
+build/CMakeFiles/
+build/Makefile
+build/bin/
+build/cmake_install.cmake
+build/compile_commands.json
+.cache/
+compile_commands.json
