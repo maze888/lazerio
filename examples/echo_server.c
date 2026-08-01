@@ -3,10 +3,10 @@
 static void read_event_cb(const lzio_context_t *ctx)
 {
     // read_bytes 길이만큼만 정확하게 잘라서 문자열로 출력
-    printf("Read Data: %.*s (Length: %zu)\n", 
-        (int)ctx->data.read_bytes, 
-        ctx->data.read_data, 
-        ctx->data.read_bytes);
+    // printf("Read Data: %.*s (Length: %zu)\n", 
+    //     (int)ctx->data.read_bytes, 
+    //     ctx->data.read_data, 
+    //     ctx->data.read_bytes);
     lzio_send_data(ctx, ctx->client_fd_index, ctx->data.read_data, ctx->data.read_bytes);
 }
 

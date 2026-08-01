@@ -1,6 +1,14 @@
 #pragma once
 
+typedef struct lzio_context lzio_context_t;
+typedef void (*lzio_event_cb_t)(const lzio_context_t *ctx);
+
 #include <liburing.h>
+
+
+#include "lzio_pipe_pool.h"
+#include "lzio_context_pool.h"
+
 
 #define NAME str_int_map
 #define KEY_TY char *
@@ -8,10 +16,9 @@
 #define KEY_CSTRING // 문자열 비교 및 해쉬함수 자동 지정
 #include "verstable.h"
 
+
 #define LZIO_PATH_MAX 256
 
-typedef struct lzio_context lzio_context_t;
-typedef void (*lzio_event_cb_t)(const lzio_context_t *ctx);
 
 typedef enum {
     OP_MULTISHOT_ACCEPT = 1,
@@ -19,6 +26,7 @@ typedef enum {
     OP_SEND,
     OP_CLOSE,
 } lzio_io_type_t;
+
 
 struct lzio_data_context {
     uint8_t *read_data;
@@ -29,6 +37,7 @@ struct lzio_data_context {
     size_t sent_bytes;
 };
 
+
 struct lzio_file_context {
     char path[LZIO_PATH_MAX];
     off_t offset;
@@ -36,9 +45,13 @@ struct lzio_file_context {
     struct statx statx_buf __attribute__((aligned(64)));
 };
 
+
 struct lzio_resource_context {
     struct io_uring *ring;
+
     str_int_map opened_file_map; // direct fd index map (for opened static file)
+    lzio_pipe_pool_t pipe_pool;
+    lzio_context_pool_t *context_pool;
     
     struct io_uring_buf_ring *provided_buffer_ring;
     uint8_t *provided_buffer_pool;
@@ -46,6 +59,7 @@ struct lzio_resource_context {
     unsigned provided_buffer_size;
     unsigned provided_buffer_gid;
 };
+
 
 typedef struct lzio_context {
     int type;   // OP_ACCEPT, OP_READ, OP_SEND, OP_SEND_FILE 등
@@ -60,7 +74,6 @@ typedef struct lzio_context {
     struct lzio_resource_context resource;
 
     int client_fd_index; // direct fd index
-    int pipe_fds[2]; // splice 처리를 위한 파이프 (TODO: 파이프풀에서 가져올 예정)
     
     // event callback
     lzio_event_cb_t accept_event_cb;

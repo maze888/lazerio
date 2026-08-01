@@ -55,7 +55,7 @@ add_multishot_accept(struct lzio *lzio)
     struct io_uring_sqe *sqe = io_uring_get_sqe_safe(&lzio->ring);
 
 
-    lzio_context_t *ctx = calloc(1, sizeof(lzio_context_t));
+    lzio_context_t *ctx = lzio_context_pool_get(lzio->context_pool);
     if (!ctx) panic("FATAL: Memory allocate fail");
 
 
@@ -63,6 +63,8 @@ add_multishot_accept(struct lzio *lzio)
 
     ctx->resource.ring = &lzio->ring;
     ctx->resource.opened_file_map = lzio->opened_file_map;
+    ctx->resource.pipe_pool = lzio->pipe_pool;
+    ctx->resource.context_pool = lzio->context_pool;
 
     ctx->resource.provided_buffer_ring = lzio->provided_buffer_ring;
     ctx->resource.provided_buffer_pool = lzio->provided_buffer_pool;
@@ -251,7 +253,7 @@ handle_read_event(struct io_uring_cqe *cqe, lzio_context_t *ctx, int *ring_add_c
             ctx->resource.provided_buffer_size,
             bid,
             io_uring_buf_ring_mask(ctx->resource.provided_buffer_num),
-            (*ring_add_count)++ // 쉽게 풀어 설명하면 ring_advance 하기전까지 ring_add 실행 카운트 
+            (*ring_add_count)++ // io_uring_buf_ring_add 실행 횟수
         );
 
         if (ctx->read_event_cb) {
@@ -388,7 +390,7 @@ handle_send_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
                 ctx->send_complete_event_cb(ctx);
             }
 
-            free(ctx);
+            lzio_context_pool_put(ctx->resource.context_pool, ctx);
         }
         else {
 
@@ -426,7 +428,7 @@ handle_send_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
 
         // 클라이언트 FIN or RST 는 multiple recv 에서 처리되도록 위임해야한다.
         // 즉 그냥 모든 경우를 무시하면 될 듯 하다.
-        free(ctx);
+        lzio_context_pool_put(ctx->resource.context_pool, ctx);
     }
     else {
 
@@ -464,7 +466,7 @@ handle_send_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
         else {
 
             LZIO_RAISE_SYS_ERROR(cqe->res, "send error");
-            free(ctx);
+            lzio_context_pool_put(ctx->resource.context_pool, ctx);
         }
     }
 
@@ -496,7 +498,7 @@ handle_data(struct io_uring_cqe *cqe, lzio_context_t *ctx, int *ring_add_count)
     }
     else if (ctx->type == OP_CLOSE) {
 
-        free(ctx);
+        lzio_context_pool_put(ctx->resource.context_pool, ctx);
     }
 
     return 0;
@@ -515,7 +517,7 @@ init_default_config(struct lzio *lzio)
 
         lzio->config.queue_depth = LZIO_DEFAULT_QUEUE_DEPTH; 
 
-        lzio->config.max_direct_files = LZIO_DEFAULT_MAX_CONN * 32;
+        lzio->config.max_direct_files = LZIO_DEFAULT_MAX_CONN * 4;
 
         lzio->config.provided_buffer_num = 4096;
         lzio->config.provided_buffer_size = getpagesize();
@@ -524,6 +526,9 @@ init_default_config(struct lzio *lzio)
         lzio->config.cqe_batch_size = LZIO_DEFAULT_CQE_BATCH_SIZE; 
 
         lzio->config.max_conn = LZIO_DEFAULT_MAX_CONN;
+        
+        lzio->config.pipe_pool_size = lzio->config.max_conn;
+        lzio->config.context_pool_size = lzio->config.max_conn;
 
         lzio->read_event_cb = NULL;
         lzio->log_cb = NULL;
@@ -537,7 +542,10 @@ direct_fd_bind(struct lzio *lzio, int listen_fd)
     struct io_uring_sqe *sqe = io_uring_get_sqe_safe(&lzio->ring);
 
 
-    io_uring_prep_files_update(sqe, &listen_fd, 1, LISTEN_SLOT_INDEX);
+    lzio->status.curr_used_direct_files = LISTEN_SLOT_INDEX; // 0번 슬롯부터 첫시작
+
+    io_uring_prep_files_update(sqe, &listen_fd, 1, lzio->status.curr_used_direct_files++);
+
     int ret = io_uring_submit(&lzio->ring);
     if (ret < 0) {
         LZIO_RAISE_SYS_ERROR(ret, "io_uring_submit() failed");
@@ -778,10 +786,15 @@ lzio_create(struct lzio **lzio)
 
     struct lzio *lz = calloc(1, sizeof(struct lzio));
     if (!lz) {
-        LZIO_RAISE_SYS_ERROR(errno, "lz: null");
-        return -1;
+        panic("Fatal: memory allocate fail");
     }
     *lzio = lz;
+
+
+    lz->context_pool = calloc(1, sizeof(lzio_context_pool_t));
+    if (!lz->context_pool) {
+        panic("Fatal: memory allocate fail");
+    }
 
 
     vt_init(&lz->opened_file_map);
@@ -793,8 +806,6 @@ lzio_create(struct lzio **lzio)
 
     // fd 제한 확장
     set_fd_limit(lz);
-
-
 
 
     return 0;
@@ -825,6 +836,10 @@ lzio_bind(struct lzio *lzio, const char *ip, uint16_t port)
 
     // Provided Buffer Ring 설정
     if (setup_buffer_ring(lzio) < 0) goto out;
+
+
+    // context pool 초기화
+    if (lzio_context_pool_init(lzio) < 0) goto out;
 
 
     // 소켓 바인딩
@@ -868,6 +883,8 @@ lzio_delete(struct lzio *lzio)
         // }
         vt_cleanup(&lzio->opened_file_map);
         io_uring_queue_exit(&(lzio->ring));
+        lzio_context_pool_destroy(lzio);
+
         free(lzio);
     }
 }
@@ -884,13 +901,16 @@ lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsig
     struct io_uring_sqe *sqe = io_uring_get_sqe_safe(ctx->resource.ring);
 
 
-    lzio_context_t *send_ctx = calloc(1, sizeof(lzio_context_t));
+    lzio_context_t *send_ctx = lzio_context_pool_get(ctx->resource.context_pool);
     if (!ctx) panic("FATAL: Memory allocate fail");
 
 
     send_ctx->type = OP_SEND;
 
     send_ctx->resource.ring = ctx->resource.ring;
+    send_ctx->resource.opened_file_map = ctx->resource.opened_file_map;
+    send_ctx->resource.pipe_pool = ctx->resource.pipe_pool;
+    send_ctx->resource.context_pool = ctx->resource.context_pool;
 
     send_ctx->client_fd_index = client_fd_index;
 
@@ -1002,11 +1022,12 @@ lzio_loop(struct lzio *lzio)
             handle_data(cqes[i], io_uring_cqe_get_data(cqes[i]), &ring_add_count);
         }
 
-        io_uring_cq_advance(ring, count);
-
         if (ring_add_count > 0) {
             io_uring_buf_ring_advance(lzio->provided_buffer_ring, ring_add_count);
         }
+
+        io_uring_cq_advance(ring, count);
+
     }
 
     safe_free(cqes);
