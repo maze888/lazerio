@@ -7,7 +7,7 @@ static void read_event_cb(const lzio_context_t *ctx)
     //     (int)ctx->data.read_bytes, 
     //     ctx->data.read_data, 
     //     ctx->data.read_bytes);
-    lzio_send_data(ctx, ctx->client_fd_index, ctx->data.read_data, ctx->data.read_bytes);
+    lzio_send_data(ctx, ctx->data.read_data, ctx->data.read_bytes);
 }
 
 int main(int argc, char **argv) 

@@ -55,14 +55,15 @@ void
 lzio_context_pool_destroy(struct lzio *lzio)
 {
 
-    if (!lzio) return;
+    if (!lzio || !lzio->context_pool) return;
+    
+    
+    lzio->context_pool->top = 0;
+    lzio->context_pool->capacity = 0;
 
 
     // 내부 포인터 순서가 어떻게 섞여 있든, 원본 메모리 블록 통째로 단 2번만 해제하면 됨
     safe_free(lzio->context_pool->memory_block);
     safe_free(lzio->context_pool->contexts);
-
-
-    lzio->context_pool->top = 0;
-    lzio->context_pool->capacity = 0;
+    safe_free(lzio->context_pool);
 }

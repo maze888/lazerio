@@ -40,7 +40,6 @@ struct lzio_config {
 // 서버 상태
 struct lzio_status {
     int curr_conn; // 접속된 커넥션 개수
-    unsigned curr_max_direct_files;  // io_uring_register_files_sparse 실행하여 등록 적용된 최대 크기
     unsigned curr_used_direct_files; // used direct file index (0부터 시작하고 순차구조)
 };
 
@@ -52,7 +51,7 @@ struct lzio {
 
     str_int_map opened_file_map;
 
-    lzio_pipe_pool_t pipe_pool;
+    lzio_pipe_pool_t *pipe_pool;
     lzio_context_pool_t *context_pool;
 
     struct lzio_config config;
@@ -73,8 +72,11 @@ int lzio_create(struct lzio **lzio);
 int lzio_bind(struct lzio *lzio, const char *ip, uint16_t port);
 void lzio_delete(struct lzio *lzio);
 
+int lzio_register_static_files(struct lzio *lzio, const char *path, const char *patterns);
 
-int lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsigned data_len);
+
+int lzio_send_data(const lzio_context_t *ctx, void *data, unsigned data_len);
+int lzio_send_file(const lzio_context_t *ctx, const char *file_path, off_t file_length);
 
 
 // 개별 설정 (lzio_bind 실행전 세팅해야 설정한 값이 적용된 서버가 구동된다.)
@@ -82,6 +84,7 @@ void lzio_config_set_buffer(struct lzio *lzio, unsigned buf_num, unsigned buf_si
 void lzio_config_set_max_conn(struct lzio *lzio, int max_conn);
 
 
+void lzio_add_accept_event_listener(struct lzio *lzio, lzio_event_cb_t cb);
 void lzio_add_read_event_listener(struct lzio *lzio, lzio_event_cb_t cb);
 void lzio_add_send_event_listener(struct lzio *lzio, lzio_event_cb_t cb);
 void lzio_add_send_complete_event_listener(struct lzio *lzio, lzio_event_cb_t cb);

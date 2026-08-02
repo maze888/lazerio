@@ -34,6 +34,8 @@ lzio_context_pool_get(lzio_context_pool_t *pool)
 static inline int
 lzio_context_pool_put(lzio_context_pool_t *pool, lzio_context_t *ctx)
 {
+    if (!ctx) return -1;
+
     if (pool->top < pool->capacity) {
         pool->contexts[pool->top] = ctx;
         pool->top++;

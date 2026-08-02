@@ -6,11 +6,14 @@
 #include "lzio.h"
 #include "lzio_log.h"
 #include "lzio_util.h"
+#include "lzio_pipe_pool.h"
 
 
 #include <sys/resource.h>
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
+#include <dirent.h>
+#include <fnmatch.h>
 
 
 #define LZIO_DEFAULT_QUEUE_DEPTH 1024
@@ -56,7 +59,7 @@ add_multishot_accept(struct lzio *lzio)
 
 
     lzio_context_t *ctx = lzio_context_pool_get(lzio->context_pool);
-    if (!ctx) panic("FATAL: Memory allocate fail");
+    if (!ctx) panic("FATAL: context allocate fail");
 
 
     ctx->type = OP_MULTISHOT_ACCEPT;
@@ -137,7 +140,7 @@ readd_multishot_recv(lzio_context_t *ctx)
 }
 
 
-static void 
+static lzio_context_t *
 add_multishot_recv(lzio_context_t *ctx, int client_fd_index)
 {
     struct io_uring_sqe *sqe = io_uring_get_sqe_safe(ctx->resource.ring);
@@ -168,6 +171,8 @@ add_multishot_recv(lzio_context_t *ctx, int client_fd_index)
 
 
     io_uring_sqe_set_data(sqe, new_ctx);
+
+    return new_ctx;
 }
 
 
@@ -188,7 +193,11 @@ handle_accept_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
 {
     if (cqe->res >= 0) {
 
-        add_multishot_recv(ctx, cqe->res); 
+        lzio_context_t *read_ctx = add_multishot_recv(ctx, cqe->res); 
+
+        if (ctx->accept_event_cb) {
+            ctx->accept_event_cb(read_ctx);
+        }
 
         // cqe 풀이 가득찬 경우 MORE 플래그가 풀린다고 함. 재등록 로직 추가한다.
         if (!(cqe->flags & IORING_CQE_F_MORE)) {
@@ -352,6 +361,7 @@ out:
     return -1;
 }
 
+
 static void
 resend_remaining(lzio_context_t *ctx)
 {
@@ -369,6 +379,7 @@ resend_remaining(lzio_context_t *ctx)
 
     io_uring_sqe_set_data(sqe, ctx);
 }
+
 
 static int 
 handle_send_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
@@ -474,34 +485,271 @@ handle_send_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
     return 0;
 }
 
+static void
+splice_send_data(lzio_context_t *ctx)
+{
+    struct io_uring_sqe *sqe = io_uring_get_sqe_safe(ctx->resource.ring);
+
+    if (ctx->file.state == LZIO_STATE_SPLICE_IN) {
+
+        io_uring_prep_splice(
+            sqe,
+            ctx->file.file_fd_index,      // file fd index
+            ctx->file.offset,             // 읽을 파일 위치(오프셋)
+            ctx->file.pipe->write_index,  // file -> pipe
+            -1,                           // 파이프는 오프셋 없음
+            ctx->file.bytes_left,         // 전송할 바이트 수
+            SPLICE_F_FD_IN_FIXED          // fd_in 인자는 direct fd index 라고 명시
+        );
+        // 입력이 direct fd 일 때는 sqe->flags 에 IOSQE_FIXED_FILE 을 세팅하면 안됨
+        // IOSQE_FIXED_FILE 은 출력이 direct fd 일 때만 선언하는게 커널 규칙이다.
+
+        // 출력(pipe) 역시 Direct FD 이므로 플래그 추가
+        sqe->flags |= IOSQE_FIXED_FILE;
+    }
+    else if (ctx->file.state == LZIO_STATE_SPLICE_OUT) {
+        io_uring_prep_splice(
+            sqe,
+            ctx->file.pipe->read_index,   // pipe read index
+            -1,                           // 파이프는 오프셋 없음
+            ctx->client_fd_index,         // pipe -> socket
+            -1,                           // 소켓은 오프셋 없음
+            ctx->file.buffered,           // pipe 에 남아있는 바이트 수
+            SPLICE_F_FD_IN_FIXED
+        );
+        sqe->flags |= IOSQE_FIXED_FILE; 
+        // sqe->flags |= IOSQE_ASYNC; // 소켓 전송 지연 시 커널 워커 스레드로 넘겨 메인 루프 방어
+    }
+
+    io_uring_sqe_set_data(sqe, ctx);
+}
+
+
+static int 
+handle_sendfile_event(struct io_uring_cqe *cqe, lzio_context_t *ctx)
+{
+    if (ctx->file.state == LZIO_STATE_SPLICE_IN) {
+
+        if (cqe->res > 0) {
+
+            ctx->file.buffered = cqe->res; // SPLICE_OUT 에서 보낼 바이트 수 
+            ctx->file.offset += cqe->res;  // 다음 읽기 위치 이동
+            ctx->file.state = LZIO_STATE_SPLICE_OUT;
+
+            splice_send_data(ctx);
+        }
+        else { // 0 or -errno
+            if (cqe->res == 0) {
+
+                /*
+                 * [io_uring splice(in) (File -> Pipe): cqe->res == 0 발생 원인]
+                 *
+                 * 1. 파일 파일 끝(EOF, End-Of-File) 도달:
+                 *  - 요청한 file.offset 이 파일의 전체 크기(file_size)와 같거나 초과한 상태에서 splice 시도.
+                 *  - 더 이상 읽을 데이터가 없으므로 커널이 0 바이트 반환.
+                 *
+                 * 2. 요청 길이(len) 0 지정:
+                 *  - bytes_left 가 0인 상태에서 splice_in 을 호출한 경우 (상태 머신 오동작).
+                 *
+                 * % 처리 가이드:
+                 *  - EOF 도달 시 아직 파일 전송(bytes_left)이 남았는데 0이 왔다면 파일이 도중에 축소(Truncate)되었거나
+                 *    잘못된 offset 설정 문제일 수 있으므로 세션 에러 종료 및 파이프/컨텍스트 반납 필요.
+                 */
+
+                LZIO_RAISE_SYS_ERROR(EINVAL, "splice_in unexpected EOF: offset %ld, bytes_left %ld", 
+                    ctx->file.offset, ctx->file.bytes_left);
+            }
+            else if (cqe->res < 0) {
+
+                /*
+                 * [io_uring splice(in) (File -> Pipe) 주요 음수 에러 코드 (-cqe->res)]
+                 *
+                 * 1. 파일 서술자 / Direct FD 에러
+                 *  - EBADF    : fd_in 또는 fd_out이 유효하지 않거나 읽기/쓰기 권한이 없음.
+                 *               SPLICE_F_FD_IN_FIXED 지정 시 Direct FD 테이블 슬롯이 비어있음.
+                 *  - ESPIPE   : 오프셋(offset)을 넘겼으나, 대상 FD가 Seek을 지원하지 않는 파일/파이프임.
+                 *
+                 * 2. 파라미터 및 타입 설정 에러
+                 *  - EINVAL   : fd_out 이 파이프(Pipe)가 아니거나, 파이프 오프셋이 -1이 아님.
+                 *               또는 미지원 splice_flags 가 지정됨.
+                 *  - EOVERFLOW: 파일 오프셋 + 전송 바이트 수가 최대 파일 오프셋 범위를 초과함.
+                 *
+                 * 3. 파이프 상태 및 자원 일시 부족
+                 *  - EAGAIN / EWOULDBLOCK : 파이프 버퍼가 꽉 차서 더 이상 쓸 수 없음 (O_NONBLOCK 상태).
+                 *  - ENOMEM               : 커널 내부 페이지 버퍼/메모리 할당 실패.
+                 *
+                 * 4. 디바이스 I/O 및 시스템 에러
+                 *  - EIO       : 디스크 하드웨어 읽기 오류 또는 파일시스템 손상.
+                 *  - ECANCELED : io_uring_prep_cancel() 호출에 의해 작업이 취소됨.
+                 */
+
+                LZIO_RAISE_SYS_ERROR(cqe->res, "splice_in failed");
+            }
+
+            // 이런 경우는 어차피 클라이언트 소켓 오류 발생하여
+            // read 쪽에서 close 정리될거라 생각하고 있으므로 따로 close sqe 를 넣지는 않는다.
+            goto err;
+        }
+    }
+    else if (ctx->file.state == LZIO_STATE_SPLICE_OUT) {
+
+        if (cqe->res > 0) {
+
+            ctx->file.buffered -= cqe->res;    // SPLICE_IN 으로 받은 buffered 바이트 수 감소
+            ctx->file.bytes_left -= cqe->res;  // 총 처리해야 할 남은 바이트 수 감소
+
+
+            // 파일 전송 완료
+            if (ctx->file.bytes_left == 0) {
+
+                lzio_pipe_pool_put(ctx->resource.pipe_pool, ctx->file.pipe);
+                lzio_context_pool_put(ctx->resource.context_pool, ctx);
+
+
+                if (ctx->send_complete_event_cb) {
+                    ctx->send_complete_event_cb(ctx);
+                }
+            }
+            // 파일 전송 미완료
+            else if (ctx->file.bytes_left > 0) {
+
+                // SPLICE_IN 에서 받은 바이트 전송 완료
+                if (ctx->file.buffered == 0) {
+
+                    // pipe 에 남아있는 바이트를 다 전송했으므로 파이프 읽기 모드로
+
+                    ctx->file.state = LZIO_STATE_SPLICE_IN;
+
+                    splice_send_data(ctx);
+                }
+                // SPLICE_IN 에서 받은 바이트 전송 미완료
+                else if (ctx->file.buffered > 0) {
+
+                    // pipe 에 아직 바이트가 남아있으므로 파이프 쓰기 모드로
+
+                    ctx->file.state = LZIO_STATE_SPLICE_OUT;
+
+                    splice_send_data(ctx);
+                }
+                else {
+                    panic("sendfile process confused");
+                }
+            }
+            else {
+                panic("sendfile process confused");
+            }
+        }
+        else if (cqe->res == 0) {
+
+            /*
+             * [io_uring splice(out) (Pipe -> Socket): cqe->res == 0 발생 원인]
+             *
+             * 1. 클라이언트 소켓 단절 (EOF / FIN 수신):
+             *  - 상대방 프로세스가 소켓을 닫았거나(FIN) 연결을 끊어 소켓 전송 버퍼 쓰기가 불가능한 상태.
+             *
+             * 2. 파이프 버퍼 고갈 / 쓰기 단 단절:
+             *  - 파이프 쓰기 단이 닫힌 상태에서 남아있는 파이프 버퍼 데이터를 모두 소비함.
+             *
+             * 3. 요청 바이트(buffered)가 0인 상태:
+             *  - ctx->file.buffered 가 0인 상태에서 splice_out 이 호출된 경우 (상태 머신 오동작).
+             */
+
+            LZIO_RAISE_SYS_ERROR(0, "splice_out unexpected 0 bytes transferred");
+            goto err;
+        }
+        else { // cqe->res < 0 (-errno)
+
+            if (cqe->res == -EAGAIN || cqe->res == -EWOULDBLOCK) {
+
+                /*
+                 * [Non-blocking 일시 대기 (EAGAIN / EWOULDBLOCK)]
+                 *
+                 * - 소켓의 전송 버퍼가 가득 찼거나, 파이프에서 즉시 읽을 수 있는 데이터가 부족한 상태.
+                 * - 동일한 상태(SPLICE_OUT)를 유지하며 splice_send_data()를 호출하여 재시도.
+                 */
+                splice_send_data(ctx);
+            }
+            else if (cqe->res == -EPIPE || cqe->res == -ECONNRESET) {
+                // 클라이언트가 먼저 연결을 끊은 정상적 예외 케이스
+                // 시스템 ERROR 로그 대신 INFO/DEBUG 로그 남김
+                // LZIO_LOG_INFO("Client disconnected during file transfer (res: %d)", cqe->res);
+            }
+            else {
+                /*
+                 * [io_uring splice(out) (Pipe -> Socket) 주요 음수 에러 코드 (-cqe->res)]
+                 *
+                 * 1. 네트워크 연결 단절 및 소켓 에러
+                 *  - -EPIPE      : 상대방이 소켓을 닫은 상태에서 전송 시도 (Broken Pipe).
+                 *  - -ECONNRESET : 상대방 프로세스가 강제 종료되었거나 RST 패킷을 수신함.
+                 *  - -ETIMEDOUT  : TCP Keep-alive 실패 또는 네트워크 회선 단절.
+                 *  - -ENOTCONN   : 소켓이 미연결 상태임.
+                 *
+                 * 2. 파일 서술자 / Direct FD 인덱스 에러
+                 *  - -EBADF : 파이프 read_index 또는 클라이언트 client_fd_index 가 유효하지 않음.
+                 *             SPLICE_F_FD_IN_FIXED 또는 IOSQE_FIXED_FILE 지정 시 슬롯 설정 오류.
+                 *
+                 * 3. 파라미터 및 인자 설정 에러
+                 *  - -EINVAL : fd_in 이 파이프가 아니거나, fd_out 이 splice 미지원 소켓임.
+                 *              파이프/소켓 오프셋 설정 오류(-1 불일치) 또는 미지원 splice_flags 지정.
+                 *
+                 * 4. 시스템 및 작업 취소 에러
+                 *  - -ECANCELED : 링 종료 진행 중이거나 io_uring_prep_cancel()에 의해 작업 취소됨.
+                 */
+
+                if (cqe->res == -EPIPE || cqe->res == -ECONNRESET) {
+                }
+                else {
+                    LZIO_RAISE_SYS_ERROR(cqe->res, "splice_out failed");
+                }
+
+                // 어떤 케이스든 pool 정리는 해야함
+                goto err;
+            }
+        }
+    }
+    else {
+        panic("sendfile process confused");
+    }
+
+    return 0;
+
+err:
+    lzio_pipe_pool_put(ctx->resource.pipe_pool, ctx->file.pipe);
+    lzio_context_pool_put(ctx->resource.context_pool, ctx);
+
+    return -1;
+}
+
 
 static int 
 handle_data(struct io_uring_cqe *cqe, lzio_context_t *ctx, int *ring_add_count)
 {
+
     if (ctx->type == OP_MULTISHOT_ACCEPT) {
 
-        if (handle_accept_event(cqe, ctx) < 0) {
-            goto out;
-        }
+        if (handle_accept_event(cqe, ctx) < 0) goto out;
     }
     else if (ctx->type == OP_MULTISHOT_READ) {
 
-        if (handle_read_event(cqe, ctx, ring_add_count) < 0) {
-            goto out;
-        }
+        if (handle_read_event(cqe, ctx, ring_add_count) < 0) goto out;
     }
     else if (ctx->type == OP_SEND) {
 
-        if (handle_send_event(cqe, ctx) < 0) {
-            goto out;
-        }
+        if (handle_send_event(cqe, ctx) < 0) goto out;
+    }
+    else if (ctx->type == OP_SENDFILE) {
+
+        if (handle_sendfile_event(cqe, ctx) < 0) goto out;
     }
     else if (ctx->type == OP_CLOSE) {
 
         lzio_context_pool_put(ctx->resource.context_pool, ctx);
+        lzio_pipe_pool_put(ctx->resource.pipe_pool, ctx->file.pipe);
     }
 
+
     return 0;
+
 
 out:
     return -1;
@@ -526,7 +774,7 @@ init_default_config(struct lzio *lzio)
         lzio->config.cqe_batch_size = LZIO_DEFAULT_CQE_BATCH_SIZE; 
 
         lzio->config.max_conn = LZIO_DEFAULT_MAX_CONN;
-        
+
         lzio->config.pipe_pool_size = lzio->config.max_conn;
         lzio->config.context_pool_size = lzio->config.max_conn;
 
@@ -539,36 +787,21 @@ init_default_config(struct lzio *lzio)
 static int 
 direct_fd_bind(struct lzio *lzio, int listen_fd)
 {
-    struct io_uring_sqe *sqe = io_uring_get_sqe_safe(&lzio->ring);
+
+    // 0번 슬롯부터 최초 시작
+    lzio->status.curr_used_direct_files = LISTEN_SLOT_INDEX;
 
 
-    lzio->status.curr_used_direct_files = LISTEN_SLOT_INDEX; // 0번 슬롯부터 첫시작
-
-    io_uring_prep_files_update(sqe, &listen_fd, 1, lzio->status.curr_used_direct_files++);
-
-    int ret = io_uring_submit(&lzio->ring);
+    int ret = io_uring_register_files_update(&lzio->ring, lzio->status.curr_used_direct_files++, &listen_fd, 1);
     if (ret < 0) {
-        LZIO_RAISE_SYS_ERROR(ret, "io_uring_submit() failed");
-        goto out;
+        LZIO_RAISE_SYS_ERROR(ret, "io_uring_register_files_update() failed)");
+        return -1;
     }
 
 
-    struct io_uring_cqe *cqe;
-    ret = io_uring_wait_cqe(&lzio->ring, &cqe);
-    if (ret < 0) {
-        LZIO_RAISE_SYS_ERROR(ret, "io_uring_wait_cqe() failed");
-        goto out;
-    }
+    // 커널 테이블에 바인딩 완료라 닫아도 상관없다.
+    close(listen_fd);
 
-
-    if (cqe->res < 0) {
-        LZIO_RAISE_SYS_ERROR(ret, "io_uring_prep_files_update() failed");
-        io_uring_cqe_seen(&lzio->ring, cqe);
-        goto out;
-    }
-
-
-    io_uring_cqe_seen(&lzio->ring, cqe);
 
     return 0;
 
@@ -791,6 +1024,12 @@ lzio_create(struct lzio **lzio)
     *lzio = lz;
 
 
+    lz->pipe_pool = calloc(1, sizeof(lzio_pipe_pool_t));
+    if (!lz->pipe_pool) {
+        panic("Fatal: memory allocate fail");
+    }
+
+
     lz->context_pool = calloc(1, sizeof(lzio_context_pool_t));
     if (!lz->context_pool) {
         panic("Fatal: memory allocate fail");
@@ -850,15 +1089,13 @@ lzio_bind(struct lzio *lzio, const char *ip, uint16_t port)
     if (direct_fd_bind(lzio, listen_fd) < 0) goto out;
 
 
-    // 커널 테이블에 바인딩 완료라 닫아도 상관없다.
-    close(listen_fd);
+    // pipe pool 초기화
+    if (lzio_pipe_pool_init(lzio) < 0) goto out;
 
 
     return 0;
 
 out:
-    lzio_delete(lzio);
-
     return -1;
 }
 
@@ -877,23 +1114,28 @@ lzio_delete(struct lzio *lzio)
         }
 
         safe_free(lzio->provided_buffer_pool);
+
         // 맵을 순회하면서 힙에 할당했던 Key 문자열들을 직접 free
-        // for (fd_map_itr it = vt_first(&server->opened_fd_map); !vt_is_end(it); it = vt_next(it)) {
-        //     free(it.data->key);
-        // }
+        for (str_int_map_itr it = vt_first(&lzio->opened_file_map); !vt_is_end(it); it = vt_next(it)) {
+            free(it.data->key);
+        }
         vt_cleanup(&lzio->opened_file_map);
+
         io_uring_queue_exit(&(lzio->ring));
+
         lzio_context_pool_destroy(lzio);
+        lzio_pipe_pool_destroy(lzio);
 
         free(lzio);
     }
 }
 
+
 int 
-lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsigned data_len)
+lzio_send_data(const lzio_context_t *ctx, void *data, unsigned data_len)
 {
-    if (!ctx || client_fd_index < 0 || !data || data_len == 0) {
-        LZIO_RAISE_SYS_ERROR(EINVAL, "ctx: %p client_fd_index: %d data: %p data_len: %u", ctx, client_fd_index, data, data_len);
+    if (!ctx || !data || data_len == 0) {
+        LZIO_RAISE_SYS_ERROR(EINVAL, "ctx: %p data: %p data_len: %u", ctx, data, data_len);
         return -1;
     }
 
@@ -902,7 +1144,7 @@ lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsig
 
 
     lzio_context_t *send_ctx = lzio_context_pool_get(ctx->resource.context_pool);
-    if (!ctx) panic("FATAL: Memory allocate fail");
+    if (!send_ctx) panic("FATAL: context allocate fail");
 
 
     send_ctx->type = OP_SEND;
@@ -912,7 +1154,7 @@ lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsig
     send_ctx->resource.pipe_pool = ctx->resource.pipe_pool;
     send_ctx->resource.context_pool = ctx->resource.context_pool;
 
-    send_ctx->client_fd_index = client_fd_index;
+    send_ctx->client_fd_index = ctx->client_fd_index;
 
     send_ctx->data.send_data = data;
     send_ctx->data.send_total_bytes = data_len;
@@ -921,7 +1163,7 @@ lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsig
 
     io_uring_prep_send(
         sqe,
-        client_fd_index,
+        send_ctx->client_fd_index,
         data,
         data_len,
         0
@@ -929,6 +1171,172 @@ lzio_send_data(const lzio_context_t *ctx, int client_fd_index, void *data, unsig
     sqe->flags |= IOSQE_FIXED_FILE;
 
     io_uring_sqe_set_data(sqe, send_ctx);
+
+    return 0;
+}
+
+
+int
+lzio_send_file(const lzio_context_t *ctx, const char *file_path, off_t file_length)
+{
+    if (!ctx || !file_path || file_length <= 0) {
+        LZIO_RAISE_SYS_ERROR(EINVAL, "ctx: %p file_path: %p file_length: %ld", ctx, file_path, file_length);
+        return -1;
+    }
+
+
+    lzio_context_t *send_ctx = lzio_context_pool_get(ctx->resource.context_pool);
+    if (!send_ctx) {
+        panic("Fatal: context allocate fail");
+    }
+
+
+    // copy read context (context_pool, pipe_pool 등 내부 리소스들은 공용으로 사용한다.)
+    *send_ctx = *ctx;
+
+
+    send_ctx->type = OP_SENDFILE;
+
+
+    // 전송할 파일 길이 및 상태 세팅
+    send_ctx->file.offset = 0;
+    send_ctx->file.bytes_left = file_length;
+    send_ctx->file.buffered = 0;
+
+
+    // 파일 전송에 사용할 pipe 세팅
+    if (lzio_pipe_pool_get(send_ctx->resource.pipe_pool, &send_ctx->file.pipe) < 0) {
+        panic("Fatal: pipe allocate fail");
+    }
+
+
+    str_int_map_itr it = vt_get(&ctx->resource.opened_file_map, (char *)file_path);
+    if (!vt_is_end(it)) {
+
+        // 이미 파일이 오픈되어 kernel fd table 에 세팅되어 있으므로 SPLICE_IN 상태로 바로 간다.
+        send_ctx->file.state = LZIO_STATE_SPLICE_IN;
+        // 미리 kernel fd table 에 등록한 static file index
+        send_ctx->file.file_fd_index = it.data->val; 
+
+        splice_send_data(send_ctx);
+    }
+    else {
+        printf("...\n");
+        // 등록된 static file 이 아니므로 openat 하여 file_fd_index 세팅
+        // TODO: 구현.. 
+    }
+
+
+    return 0;
+
+out:
+    lzio_context_pool_put(ctx->resource.context_pool, send_ctx);
+
+    return -1;
+}
+
+
+// 패턴 예시:
+//   * : 확장자나 이름에 상관없이 모든 파일 (index.html, favicon.ico, script.js 등)
+//   *.html : html 확장자를 가진 모든 파일
+//   image.* : 확장자와 상관없이 파일명이 image인 모든 파일
+//   "*.html,*.css,*.js,*.woff,*.woff2,*.ttf" : 웹 브라우저가 자주 요청하는 프론트엔드 핵심 파일들만 모은 조합
+int lzio_register_static_files(struct lzio *lzio, const char *path, const char *patterns) {
+
+    // 1. 콤마로 구분된 패턴 문자열 파싱 (성능을 위해 루프 밖에서 1회 수행)
+    char pat_buf[256] = {0};
+    strncpy(pat_buf, patterns, sizeof(pat_buf) - 1);
+    pat_buf[sizeof(pat_buf) - 1] = '\0';
+
+
+    char *pat_arr[16]; // 최대 16개 패턴 지원 가정
+    int pat_cnt = 0;
+    char *saveptr;
+
+
+    char *tok = strtok_r(pat_buf, ",", &saveptr);
+    while (tok != NULL && pat_cnt < 16) {
+        pat_arr[pat_cnt++] = tok;
+        tok = strtok_r(NULL, ",", &saveptr);
+    }
+
+
+    char abs_path[LZIO_HALF_PATH_MAX] = {0};
+    if (realpath(path, abs_path) == NULL) {
+        LZIO_RAISE_SYS_ERROR(errno, "realpath() fail");
+        return -1;
+    }
+
+
+    // 2. 디렉토리 열기
+    DIR *dir = opendir(abs_path);
+    if (!dir) {
+        LZIO_RAISE_SYS_ERROR(errno, "opendir() fail");
+        return -1;
+    }
+
+
+    // 3. 디렉토리 내 파일 순회
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+
+        // 현재 디렉토리(.)와 상위 디렉토리(..) 무시
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+
+        // 4. 추출된 패턴들과 매칭 검사
+        for (int i = 0; i < pat_cnt; i++) {
+
+            // fnmatch 반환값이 0이면 패턴과 일치함
+            // FNM_CASEFOLD 플래그를 넣으면 대소문자를 구분하지 않습니다(선택사항).
+            if (fnmatch(pat_arr[i], entry->d_name, 0) == 0) {
+
+                // dirfd() 로 얻은 fd 는 closedir 이 알아서 같이 닫아줌
+                int dir_fd = dirfd(dir); // opendir()로 얻은 DIR*의 디렉터리 FD 추출
+                if (dir_fd < 0) {
+                    LZIO_RAISE_SYS_ERROR(errno, "dirfd() fail: d_name: %.128s", entry->d_name);
+                    continue;
+                }
+
+
+                // 전체 경로 문자열을 만들 필요 없이, 디렉터리 FD와 d_name만 넘겨서 파일 열기 가능
+                int file_fd = openat(dir_fd, entry->d_name, O_RDONLY);
+                if (file_fd < 0) {
+                    LZIO_RAISE_SYS_ERROR(errno, "openat() fail: d_name: %.128s", entry->d_name);
+                    continue;
+                }
+
+
+                // 패턴이 일치하므로 open() 후 direct file arr 에 등록한다.
+                int ret = io_uring_register_files_update(&lzio->ring, lzio->status.curr_used_direct_files, &file_fd, 1);
+                if (ret < 0) {
+                    LZIO_RAISE_SYS_ERROR(ret, "io_uring_register_files_update() failed: d_name: %.128s", entry->d_name);
+                }
+
+
+                char *full_path = calloc(1, LZIO_PATH_MAX);
+                if (!full_path) {
+                    panic("Fatal: memory allocate fail");
+                }
+                snprintf(full_path, LZIO_PATH_MAX, "%s/%s", abs_path, entry->d_name);
+
+                // curr_used_direct_files 는 kernel fd array 의 index 값이다. 
+                // listen_fd 부터 등록하는데 0 부터 시작해서 순차적으로 늘어나도록 구현된다.
+                vt_insert(&lzio->opened_file_map, full_path, lzio->status.curr_used_direct_files++);
+
+
+                // 커널 테이블에 등록됐으므로 닫는다.
+                close(file_fd);
+
+
+                break; // 이미 일치했으므로 나머지 패턴은 검사할 필요 없음
+            }
+        }
+    }
+
+
+    closedir(dir);
 
     return 0;
 }
@@ -948,6 +1356,13 @@ void
 lzio_config_set_max_conn(struct lzio *lzio, int max_conn)
 {
     if (lzio) lzio->config.max_conn = max_conn;
+}
+
+
+void 
+lzio_add_accept_event_listener(struct lzio *lzio, lzio_event_cb_t cb)
+{
+    if (lzio) lzio->accept_event_cb = cb;
 }
 
 
@@ -1019,10 +1434,19 @@ lzio_loop(struct lzio *lzio)
 
         int ring_add_count = 0;
         for (unsigned i = 0; i < count; i++) {
-            handle_data(cqes[i], io_uring_cqe_get_data(cqes[i]), &ring_add_count);
+
+            lzio_context_t *ctx = io_uring_cqe_get_data(cqes[i]);
+
+            if (!ctx) {
+                // TODO: user_data가 없는 이벤트는 무시하거나 경고 로그 남기기
+                continue;
+            }
+
+            handle_data(cqes[i], ctx, &ring_add_count);
         }
 
         if (ring_add_count > 0) {
+
             io_uring_buf_ring_advance(lzio->provided_buffer_ring, ring_add_count);
         }
 

@@ -17,13 +17,15 @@ typedef void (*lzio_event_cb_t)(const lzio_context_t *ctx);
 #include "verstable.h"
 
 
-#define LZIO_PATH_MAX 256
+#define LZIO_PATH_MAX 1024
+#define LZIO_HALF_PATH_MAX ((LZIO_PATH_MAX) >> 1)
 
 
 typedef enum {
     OP_MULTISHOT_ACCEPT = 1,
     OP_MULTISHOT_READ,
     OP_SEND,
+    OP_SENDFILE,
     OP_CLOSE,
 } lzio_io_type_t;
 
@@ -39,10 +41,22 @@ struct lzio_data_context {
 
 
 struct lzio_file_context {
-    char path[LZIO_PATH_MAX];
-    off_t offset;
-    size_t bytes_left;
+    // path 배열 공간 절약해본다. 꼭 필요한 경우는 lzio_util.c 의 get_path_from_direct_fd 함수 참고
+    // char path[LZIO_PATH_MAX];
+
+    off_t offset;        // 현재 파일 읽기 오프셋
+    size_t bytes_left;   // 남은 전송 바이트 수
+    size_t buffered;     // splice_in 으로 파이프에 들어간 바이트 수
+
+    int file_fd_index;
+    lzio_pipe_pair_t *pipe;
+
     struct statx statx_buf __attribute__((aligned(64)));
+
+    enum {
+        LZIO_STATE_SPLICE_IN,
+        LZIO_STATE_SPLICE_OUT
+    } state;
 };
 
 
@@ -50,7 +64,7 @@ struct lzio_resource_context {
     struct io_uring *ring;
 
     str_int_map opened_file_map; // direct fd index map (for opened static file)
-    lzio_pipe_pool_t pipe_pool;
+    lzio_pipe_pool_t *pipe_pool;
     lzio_context_pool_t *context_pool;
     
     struct io_uring_buf_ring *provided_buffer_ring;

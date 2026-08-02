@@ -12,8 +12,8 @@ struct io_uring;
 // Direct FD와 동기 드레인을 모두 지원하는 파이프 구조체
 typedef struct lzio_pipe_pair {
     int sys_read_fd;  // 동기 드레인(read)을 위해 유지하는 시스템 FD
-    int read_idx;     // io_uring splice용 Direct FD 인덱스
-    int write_idx;    // io_uring splice용 Direct FD 인덱스
+    int read_index;     // io_uring splice용 Direct FD 인덱스
+    int write_index;    // io_uring splice용 Direct FD 인덱스
 } lzio_pipe_pair_t;
 
 
@@ -49,27 +49,31 @@ pipe_drain_fast(int read_fd)
 
 // 풀에서 파이프 쌍 가져오기
 static inline int 
-lzio_pipe_pool_get(lzio_pipe_pool_t *pool, lzio_pipe_pair_t *pair) 
+lzio_pipe_pool_get(lzio_pipe_pool_t *pool, lzio_pipe_pair_t **pair) 
 {
     if (pool->top > 0) {
         pool->top--;
-        *pair = pool->pipes[pool->top];
+        *pair = &pool->pipes[pool->top];
         return 0;
     }
+
     return -1;
 }
 
 
 // 사용 완료된 파이프 드레인 후 풀에 반환
 static inline int 
-lzio_pipe_pool_put(lzio_pipe_pool_t *pool, lzio_pipe_pair_t pair) 
+lzio_pipe_pool_put(lzio_pipe_pool_t *pool, lzio_pipe_pair_t *pair) 
 {
-    pipe_drain_fast(pair.sys_read_fd);
+    if (!pair) return -1;
+
+    pipe_drain_fast(pair->sys_read_fd);
 
     if (pool->top < pool->capacity) {
-        pool->pipes[pool->top] = pair;
+        pool->pipes[pool->top] = *pair;
         pool->top++;
         return 0;
     }
+
     return -1;
 }
